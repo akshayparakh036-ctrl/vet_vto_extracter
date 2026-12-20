@@ -1,15 +1,21 @@
 // ==UserScript==
 // @name         VET/VTO Watchdog + Accepted Names CSV (DSO2)
 // @namespace    vet-vto-watchdog
-// @version      2.0.2-watchdog
-// @description  Watches DSO2 opportunity-admin for VET/VTO changes (alerts) and downloads accepted associates as CSV
+// @version      2.1.0-watchdog
+// @description  Watches DSO2 opportunity-admin for VET/VTO changes, downloads accepted associates as CSV. Includes a forced self-update watchdog (GitHub).
 // @match        https://scheduling.amazon.com/*
 // @noframes
 // @homepageURL  https://github.com/akshayparakh036-ctrl/vet_vto_extracter
 // @supportURL   https://github.com/akshayparakh036-ctrl/vet_vto_extracter/issues
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/main/vet_vto_watchdog.user.js
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/main/vet_vto_watchdog.user.js
-// @grant        none
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.1.0
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.1.0
+// @author       Akshay(akparaks)
+// @grant        GM_xmlhttpRequest
+// @grant        GM_openInTab
+// @grant        GM_notification
+// @grant        GM_registerMenuCommand
+// @connect      raw.githubusercontent.com
+// @connect      github.com
 // @run-at       document-idle
 // ==/UserScript==
 
@@ -299,6 +305,7 @@
     panel.appendChild(b3);
 
     panel.appendChild(wdBox());
+    panel.appendChild(updBox());
     const bar = document.createElement('div');
     bar.style.marginTop = '10px';
     bar.appendChild(btn('Download selected CSV', () => {
@@ -433,7 +440,7 @@
 
   // ---------- WATCHDOG ----------
   const wd = { on: false, running: false, interval: 30, clickSearch: false, autoDl: false, sound: true,
-               timer: null, snap: null, empty: 0, log: [], alert: false, last: '' };
+               timer: null, snap: null, empty: 0, log: [], alert: false, last: '', autoUpdate: true, promptedVer: '' };
   let baseTitle = '';
   let actx = null;
   const LS = 'vvc_watchdog_v1';
@@ -441,7 +448,7 @@
   function loadSettings() {
     try {
       const j = JSON.parse(localStorage.getItem(LS) || '{}');
-      ['interval', 'clickSearch', 'autoDl', 'sound', 'on'].forEach(k => { if (k in (j.wd || {})) wd[k] = j.wd[k]; });
+      ['interval', 'clickSearch', 'autoDl', 'sound', 'on', 'autoUpdate', 'promptedVer'].forEach(k => { if (k in (j.wd || {})) wd[k] = j.wd[k]; });
       if (j.st) {
         ['vet', 'vto', 'time', 'hl', 'kw'].forEach(k => { if (k in j.st) st[k] = j.st[k]; });
         st.off = new Set(j.st.off || []);
@@ -451,7 +458,7 @@
   function saveSettings() {
     try {
       localStorage.setItem(LS, JSON.stringify({
-        wd: { interval: wd.interval, clickSearch: wd.clickSearch, autoDl: wd.autoDl, sound: wd.sound, on: wd.on },
+        wd: { interval: wd.interval, clickSearch: wd.clickSearch, autoDl: wd.autoDl, sound: wd.sound, on: wd.on, autoUpdate: wd.autoUpdate, promptedVer: wd.promptedVer },
         st: { vet: st.vet, vto: st.vto, time: st.time, hl: st.hl, kw: st.kw, off: [...st.off] }
       }));
     } catch (e) { /* ignore */ }
@@ -473,7 +480,8 @@
     if (!/^🔴/.test(document.title)) baseTitle = document.title;
     dot.style.background = wd.alert ? '#d93025' : (wd.on ? '#2e9d4a' : '#6f42c1');
     dot.style.animation = wd.alert ? 'vvcBlink .7s infinite' : 'none';
-    dot.title = wd.on ? `Watching every ${wd.interval}s - last check ${wd.last || '-'}` : 'VET / VTO timings';
+    dot.style.borderColor = updInfo.state === 'available' ? '#ff9900' : '#fff';
+    dot.title = (wd.on ? `Watching every ${wd.interval}s - last check ${wd.last || '-'}` : 'VET / VTO timings') + (updInfo.state === 'available' ? ' | UPDATE ' + updInfo.latest + ' available' : '');
     document.title = wd.alert ? '🔴 CHANGE - ' + baseTitle : baseTitle;
   }
 
@@ -501,8 +509,9 @@
     wd.alert = true;
     beep();
     try {
-      if ('Notification' in window && Notification.permission === 'granted')
-        new Notification('VET/VTO change', { body: events.slice(0, 4).join('\n') });
+      const body = events.slice(0, 4).join('\n');
+      if (typeof GM_notification !== 'undefined') GM_notification({ title: 'VET/VTO change', text: body, timeout: 0 });
+      else if ('Notification' in window && Notification.permission === 'granted') new Notification('VET/VTO change', { body });
     } catch (e) { /* ignore */ }
     updateDot();
   }
@@ -623,7 +632,92 @@
     saveSettings();
   }
 
+  // ---------- SELF-UPDATE WATCHDOG (checks GitHub, forces the install page when a newer @version exists) ----------
+  const UPDATE_URL = 'https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js';
+  const verNums = v => (String(v).match(/\d+/g) || []).map(Number);
+  function isNewer(a, b) {
+    const x = verNums(a), y = verNums(b);
+    for (let i = 0; i < Math.max(x.length, y.length); i++) {
+      const d = (x[i] || 0) - (y[i] || 0);
+      if (d) return d > 0;
+    }
+    return false;
+  }
+  const curVer = () => (typeof GM_info !== 'undefined' && GM_info.script ? GM_info.script.version : '0');
+  const updInfo = { state: 'idle', latest: '', checked: '' };
+
+  function refreshUpd() { updateDot(); if (panel.style.display === 'block' && !busy) render(); }
+  function openInstall(ver) {
+    const url = UPDATE_URL + '?v=' + encodeURIComponent(ver || updInfo.latest || Date.now());
+    if (typeof GM_openInTab !== 'undefined') GM_openInTab(url, { active: true, insert: true });
+    else window.open(url, '_blank');
+  }
+  function toast(title, text, onclick) {
+    try {
+      if (typeof GM_notification !== 'undefined') GM_notification({ title, text, timeout: 0, onclick });
+    } catch (e) { /* ignore */ }
+  }
+
+  function checkUpdate(manual) {
+    if (typeof GM_xmlhttpRequest === 'undefined') { if (manual) setStatus('Update check needs Tampermonkey (GM_xmlhttpRequest)'); return; }
+    updInfo.state = 'checking';
+    if (manual) refreshUpd();
+    GM_xmlhttpRequest({
+      method: 'GET',
+      url: UPDATE_URL + '?t=' + Date.now(),
+      headers: { 'Cache-Control': 'no-cache' },
+      timeout: 15000,
+      onload: r => {
+        updInfo.checked = nowStr();
+        const m = /@version\s+(\S+)/.exec(r.responseText || '');
+        if (r.status !== 200 || !m) {
+          updInfo.state = 'error';
+          if (manual) setStatus('Update check failed (HTTP ' + r.status + ')');
+        } else {
+          updInfo.latest = m[1];
+          if (isNewer(m[1], curVer())) {
+            updInfo.state = 'available';
+            if (manual || wd.promptedVer !== m[1]) addLog('UPDATE available: ' + curVer() + ' -> ' + m[1]);
+            toast('VET/VTO script update', 'Version ' + m[1] + ' is available. Click to install.', () => openInstall(m[1]));
+            if (wd.autoUpdate && wd.promptedVer !== m[1]) { wd.promptedVer = m[1]; saveSettings(); openInstall(m[1]); }
+          } else {
+            updInfo.state = 'current';
+            if (manual) { setStatus('Up to date (' + curVer() + ')'); toast('VET/VTO script', 'Up to date: ' + curVer()); }
+          }
+        }
+        refreshUpd();
+      },
+      onerror: () => { updInfo.state = 'error'; updInfo.checked = nowStr(); if (manual) setStatus('Update check failed (network)'); refreshUpd(); },
+      ontimeout: () => { updInfo.state = 'error'; if (manual) setStatus('Update check timed out'); refreshUpd(); }
+    });
+  }
+
+  function updBox() {
+    const b = box('5. Self-update');
+    const info = document.createElement('div');
+    info.style.cssText = 'font-size:12px;margin-bottom:4px';
+    const st2 = { idle: 'not checked yet', checking: 'checking...', current: 'up to date', available: 'NEW VERSION ' + updInfo.latest + ' available', error: 'check failed' }[updInfo.state];
+    info.textContent = `Installed ${curVer()} - ${st2}` + (updInfo.checked ? ` (last check ${updInfo.checked})` : '');
+    if (updInfo.state === 'available') info.style.cssText += ';color:#b45f06;font-weight:bold';
+    b.appendChild(info);
+    const r = document.createElement('div');
+    r.appendChild(btn('Check now', () => checkUpdate(true)));
+    if (updInfo.state === 'available') r.appendChild(btn('Install update', () => openInstall(updInfo.latest)));
+    b.appendChild(r);
+    const c = document.createElement('div');
+    c.style.marginTop = '4px';
+    c.appendChild(chk('Auto-open install page when a new version is found', wd.autoUpdate, v => { wd.autoUpdate = v; }));
+    b.appendChild(c);
+    return b;
+  }
+
   loadSettings();
   setInterval(guard, 2000);
   guard();
+  if (typeof GM_registerMenuCommand !== 'undefined') {
+    GM_registerMenuCommand('Check for update now', () => checkUpdate(true));
+    GM_registerMenuCommand('Open install page', () => openInstall(updInfo.latest));
+  }
+  setTimeout(() => checkUpdate(false), 8000);
+  setInterval(() => checkUpdate(false), 30 * 60 * 1000);
 })();
