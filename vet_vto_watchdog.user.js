@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         VET/VTO Watchdog + Accepted Names CSV (DSO2)
 // @namespace    vet-vto-watchdog
-// @version      2.2.0-watchdog
+// @version      2.3.0-watchdog
 // @description  Watches DSO2 opportunity-admin for VET/VTO changes, downloads accepted associates as CSV. Includes a forced self-update watchdog (GitHub).
 // @match        https://scheduling.amazon.com/*
 // @noframes
 // @homepageURL  https://github.com/akshayparakh036-ctrl/vet_vto_extracter
 // @supportURL   https://github.com/akshayparakh036-ctrl/vet_vto_extracter/issues
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.2.0
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.2.0
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.3.0
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.3.0
 // @author       Akshay(akparaks)
 // @grant        GM_xmlhttpRequest
 // @grant        GM_openInTab
@@ -163,6 +163,12 @@
         rows.filter(r => st.hl === 'all' || (st.hl === 'only' ? r.hl : !r.hl))
           .forEach(r => records.push([date, s.type, s.groups, s.start, s.end, ...r.c, r.hl ? 'Yes' : 'No']));
       }
+      const seen = new Set();
+      for (let i = records.length - 1; i >= 0; i--) {
+        const k = records[i].join('|');
+        if (seen.has(k)) records.splice(i, 1); else seen.add(k);
+      }
+      records.sort((a, b) => (a[0] + a[1] + a[3] + a[4]).localeCompare(b[0] + b[1] + b[3] + b[4]) || String(a[5]).localeCompare(String(b[5])));
       if (!records.length) { setStatus('No accepted names found'); }
       else {
         download(fileName, toCSV(records));
@@ -210,6 +216,7 @@
 
   const st = { vet: true, vto: true, time: '', off: new Set(), hl: 'all', kw: 'Nexus', pageFilter: false, pfWasOn: false, ov: {} };
   const slotKey = s => [s.date, s.type, s.start, s.end, s.groups].join('~');
+  const gKey = s => [s.date, s.type, s.start, s.end].join('~');
   const todayStr = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
   const pad = x => x.replace(/^(\d):/, '0$1:');
 
@@ -225,7 +232,7 @@
     });
   }
   const typeOk = s => (s.type === 'VET' && st.vet) || (s.type === 'VTO' && st.vto);
-  const isChosen = s => typeOk(s) && timeMatch(s) && !st.off.has(slotKey(s));
+  const isChosen = s => typeOk(s) && timeMatch(s) && !st.off.has(gKey(s));
   const chosen = slots => slots.filter(s => isChosen(s) && s.accepted > 0);
 
   function chk(label, checked, onch) {
@@ -259,35 +266,57 @@
     getSlots().forEach(sl => { sl.tr.style.display = (st.pageFilter && !typeOk(sl)) ? 'none' : ''; });
   }
 
+  let view = 'main';
+
+  // combine slots that share date + type + start + end (e.g. two VETs at 03:30) into one entry
+  function groupSlots(list) {
+    const m = new Map();
+    list.forEach(s => {
+      const k = gKey(s);
+      if (!m.has(k)) m.set(k, { key: k, date: s.date, type: s.type, start: s.start, end: s.end, slots: [], accepted: 0, total: 0 });
+      const g = m.get(k);
+      g.slots.push(s); g.accepted += s.accepted; g.total += s.total;
+    });
+    return [...m.values()];
+  }
+
   function render() {
     if (busy) return;
     const slots = getSlots();
     panel.innerHTML = '';
-    panel.innerHTML = '<b>VET / VTO accepted names</b>';
+    const head = document.createElement('div');
+    head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:14px';
+    const title = document.createElement('b');
+    title.textContent = view === 'main' ? 'VET / VTO accepted names' : 'Settings';
+    const gear = document.createElement('span');
+    gear.textContent = view === 'main' ? '\u2699' : '\u2715';
+    gear.title = view === 'main' ? 'Settings' : 'Back';
+    gear.style.cssText = 'cursor:pointer;font-size:20px;line-height:1;padding:0 4px;color:' +
+      (view === 'main' && updInfo.state === 'available' ? '#ff9900' : '#444');
+    gear.onclick = () => { view = view === 'main' ? 'settings' : 'main'; render(); };
+    head.appendChild(title);
+    head.appendChild(gear);
+    panel.appendChild(head);
+    if (view === 'settings') renderSettings(); else renderMain(slots);
+    panel.appendChild(status);
+  }
 
-    // 1. type filter
+  function renderMain(slots) {
+    // 1. type
     const b1 = box('1. Type');
     b1.appendChild(chk('VET', st.vet, v => { st.vet = v; applyPageFilter(); render(); }));
     b1.appendChild(chk('VTO', st.vto, v => { st.vto = v; applyPageFilter(); render(); }));
-    const pf = document.createElement('div');
-    pf.style.marginTop = '3px';
-    pf.appendChild(chk('Also hide the other type on the page table', st.pageFilter, v => { st.pageFilter = v; st.pfWasOn = true; applyPageFilter(); }));
-    b1.appendChild(pf);
+    if (st.time.trim()) {
+      const tf = document.createElement('div');
+      tf.style.cssText = 'margin-top:3px;font-size:11px;color:#b45f06';
+      tf.appendChild(document.createTextNode(`Timing filter active: "${st.time}"  `));
+      tf.appendChild(btn('Clear', () => { st.time = ''; render(); }));
+      b1.appendChild(tf);
+    }
     panel.appendChild(b1);
 
-    // 2. timings
-    const b2 = box('2. Timings');
-    const inp = document.createElement('input');
-    inp.type = 'text'; inp.value = st.time;
-    inp.placeholder = 'e.g. 03:30, 06:30-13:00';
-    inp.style.cssText = 'width:95%;padding:3px;box-sizing:border-box';
-    inp.onchange = () => { st.time = inp.value; render(); };
-    b2.appendChild(inp);
-    const hint = document.createElement('div');
-    hint.style.cssText = 'color:#888;font-size:11px;margin:2px 0 4px';
-    hint.textContent = 'Type times (matches start or end; "06:30-13:00" matches the exact slot) or tick slots below. Blank = all.';
-    b2.appendChild(hint);
-    // slots grouped by date: collapsible, only today's date is open by default
+    // 2. slots grouped by date (collapsible; only today open by default), same-time slots combined
+    const b2 = box('2. Slots');
     const today = todayStr();
     const dates = [...new Set(slots.map(s => s.date || ''))].sort();
     const isOpen = d => (d in st.ov ? !!st.ov[d] : d === today);
@@ -299,9 +328,10 @@
     }
     if (st.vet || st.vto) dates.forEach(d => {
       const ds = slots.filter(s => (s.date || '') === d && typeOk(s));
+      const groups = groupSlots(ds);
       const label = (slots.find(s => (s.date || '') === d) || {}).dateLabel || 'Unknown date';
       const open = isOpen(d);
-      const nT = ds.filter(s => s.type === 'VTO').length, nV = ds.filter(s => s.type === 'VET').length;
+      const nT = groups.filter(g => g.type === 'VTO').length, nV = groups.filter(g => g.type === 'VET').length;
       const hd = document.createElement('div');
       hd.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:6px;padding:3px 4px;background:#f1eaff;border-radius:4px;cursor:pointer;font-weight:bold';
       const arrow = document.createElement('span');
@@ -315,14 +345,14 @@
       const cb = document.createElement('input');
       cb.type = 'checkbox';
       cb.title = 'Select / unselect every slot on this date';
-      cb.checked = ds.length > 0 && ds.every(s => !st.off.has(slotKey(s)));
+      cb.checked = groups.length > 0 && groups.every(g => !st.off.has(g.key));
       cb.onclick = e => e.stopPropagation();
-      cb.onchange = () => { ds.forEach(s => (cb.checked ? st.off.delete(slotKey(s)) : st.off.add(slotKey(s)))); render(); };
+      cb.onchange = () => { groups.forEach(g => (cb.checked ? st.off.delete(g.key) : st.off.add(g.key))); render(); };
       hd.appendChild(cb);
       hd.onclick = () => { st.ov[d] = !open; render(); };
       b2.appendChild(hd);
       if (!open) return;
-      if (!ds.length) {
+      if (!groups.length) {
         const e = document.createElement('div');
         e.style.cssText = 'color:#888;padding:2px 6px';
         e.textContent = 'No slots of the selected type';
@@ -330,35 +360,66 @@
         return;
       }
       ['VTO', 'VET'].forEach(type => {
-        const list = ds.filter(s => s.type === type)
+        const list = groups.filter(g => g.type === type)
           .sort((a, b) => (a.start + a.end).localeCompare(b.start + b.end));
         if (!list.length) return;
         const th = document.createElement('div');
         th.style.cssText = 'font-weight:bold;margin:4px 0 0 6px';
         th.textContent = `${type} (${list.length})`;
         b2.appendChild(th);
-        list.forEach(s => {
+        list.forEach(g => {
           const row = document.createElement('div');
           row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:1px 0 1px 6px';
-          const ok = timeMatch(s);
+          const ok = timeMatch(g);
           if (!ok) row.style.opacity = '.4';
-          row.appendChild(chk(`${s.start} - ${s.end} (${s.accepted}/${s.total})`, ok && !st.off.has(slotKey(s)),
-            v => { if (v) st.off.delete(slotKey(s)); else st.off.add(slotKey(s)); }));
-          row.appendChild(btn('CSV', () => run([s], `${s.date || 'date'}_${type}_${s.start.replace(':', '')}-${s.end.replace(':', '')}.csv`)));
+          const many = g.slots.length > 1 ? `  \u00D7${g.slots.length}` : '';
+          row.appendChild(chk(`${g.start} - ${g.end} (${g.accepted}/${g.total})${many}`, ok && !st.off.has(g.key),
+            v => { if (v) st.off.delete(g.key); else st.off.add(g.key); }));
+          row.appendChild(btn('CSV', () => run(g.slots, `${g.date || 'date'}_${type}_${g.start.replace(':', '')}-${g.end.replace(':', '')}.csv`)));
           b2.appendChild(row);
         });
       });
     });
     panel.appendChild(b2);
 
-    // 3. highlight filter
-    const b3 = box('3. Highlighted / Nexus');
+    const bar = document.createElement('div');
+    bar.style.marginTop = '10px';
+    const n = chosen(slots).length;
+    bar.appendChild(btn(`Download selected CSV (${n} slot${n === 1 ? '' : 's'})`, () => {
+      const sel = chosen(slots);
+      if (!sel.length) { setStatus('Nothing selected'); return; }
+      const tag = [st.vet && 'VET', st.vto && 'VTO'].filter(Boolean).join('_') || 'VET_VTO';
+      run(sel, `${tag}_selected${st.hl !== 'all' ? '_' + st.hl : ''}.csv`);
+    }));
+    panel.appendChild(bar);
+  }
+
+  function renderSettings() {
+    // timings
+    const b2 = box('Timings filter');
+    const inp = document.createElement('input');
+    inp.type = 'text'; inp.value = st.time;
+    inp.placeholder = 'e.g. 03:30, 06:30-13:00';
+    inp.style.cssText = 'width:95%;padding:3px;box-sizing:border-box';
+    inp.onchange = () => { st.time = inp.value; };
+    b2.appendChild(inp);
+    const hint = document.createElement('div');
+    hint.style.cssText = 'color:#888;font-size:11px;margin:2px 0 4px';
+    hint.textContent = 'A single time matches a slot start or end; "06:30-13:00" matches the exact slot. Blank = all timings.';
+    b2.appendChild(hint);
+    const pf = document.createElement('div');
+    pf.appendChild(chk('Hide the other type on the page table too', st.pageFilter, v => { st.pageFilter = v; st.pfWasOn = true; applyPageFilter(); }));
+    b2.appendChild(pf);
+    panel.appendChild(b2);
+
+    // highlight
+    const b3 = box('Highlighted / Nexus');
     b3.appendChild(radio('Include everyone', 'all'));
     b3.appendChild(radio('Eliminate highlighted', 'exclude'));
     b3.appendChild(radio('Show only highlighted', 'only'));
     const kwRow = document.createElement('div');
     kwRow.style.marginTop = '4px';
-    kwRow.appendChild(document.createTextNode('Also count as highlighted if row contains: '));
+    kwRow.appendChild(document.createTextNode('Also highlighted if row contains: '));
     const kw = document.createElement('input');
     kw.type = 'text'; kw.value = st.kw; kw.style.cssText = 'width:90px;padding:2px';
     kw.onchange = () => { st.kw = kw.value.trim(); };
@@ -366,23 +427,17 @@
     b3.appendChild(kwRow);
     const note = document.createElement('div');
     note.style.cssText = 'color:#888;font-size:11px';
-    note.textContent = 'Highlighted = row has a coloured background in the popup, or contains the word above.';
+    note.textContent = 'Highlighted = coloured row background in the popup, or contains the word above.';
     b3.appendChild(note);
     panel.appendChild(b3);
 
     panel.appendChild(wdBox());
     panel.appendChild(updBox());
+
     const bar = document.createElement('div');
     bar.style.marginTop = '10px';
-    bar.appendChild(btn('Download selected CSV', () => {
-      const sel = chosen(slots);
-      if (!sel.length) { setStatus('Nothing selected'); return; }
-      const tag = [st.vet && 'VET', st.vto && 'VTO'].filter(Boolean).join('_') || 'VET_VTO';
-      run(sel, `${tag}_selected${st.hl !== 'all' ? '_' + st.hl : ''}.csv`);
-    }));
     bar.appendChild(btn('Diagnostics', diagnose));
     panel.appendChild(bar);
-    panel.appendChild(status);
   }
 
   // ---------- DIAGNOSTICS ----------
@@ -585,7 +640,11 @@
 
   function snapshot(slots) {
     const m = {};
-    slots.forEach(s => { m[slotKey(s)] = { acc: s.accepted, tot: s.total, label: `${s.date} ${s.type} ${s.start}-${s.end}` }; });
+    slots.forEach(s => {
+      const k = gKey(s);
+      if (!m[k]) m[k] = { acc: 0, tot: 0, label: `${s.date} ${s.type} ${s.start}-${s.end}` };
+      m[k].acc += s.accepted; m[k].tot += s.total;
+    });
     return m;
   }
   function diffSnap(a, b) {
@@ -623,7 +682,7 @@
         ev.forEach(addLog);
         raise(ev);
         if (wd.autoDl) {
-          const sel = slots.filter(s => keys.has(slotKey(s)) && s.accepted > 0);
+          const sel = slots.filter(s => keys.has(gKey(s)) && s.accepted > 0);
           if (sel.length) await run(sel, 'watch_' + new Date().toISOString().slice(0, 16).replace(/[:T]/g, '-') + '.csv');
         }
       }
