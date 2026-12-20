@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         VET/VTO Watchdog + Accepted Names CSV (DSO2)
 // @namespace    vet-vto-watchdog
-// @version      2.1.0-watchdog
+// @version      2.2.0-watchdog
 // @description  Watches DSO2 opportunity-admin for VET/VTO changes, downloads accepted associates as CSV. Includes a forced self-update watchdog (GitHub).
 // @match        https://scheduling.amazon.com/*
 // @noframes
 // @homepageURL  https://github.com/akshayparakh036-ctrl/vet_vto_extracter
 // @supportURL   https://github.com/akshayparakh036-ctrl/vet_vto_extracter/issues
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.1.0
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.1.0
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.2.0
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.2.0
 // @author       Akshay(akparaks)
 // @grant        GM_xmlhttpRequest
 // @grant        GM_openInTab
@@ -40,8 +40,17 @@
   }
 
   // ---------- read the opportunities table ----------
+  const DATE_RE = /^\d{4}-\d{2}-\d{2}(\s+[A-Za-z]+)?$/;
+  function dateHeaders() {
+    return [...document.querySelectorAll('body *')].filter(e => {
+      if (e.childElementCount > 2 || e.textContent.length > 40) return false;
+      const t = txt(e);
+      return DATE_RE.test(t) && ![...e.children].some(c => DATE_RE.test(txt(c)));
+    });
+  }
   function getSlots() {
     const out = [];
+    const dHeads = dateHeaders();
     document.querySelectorAll('tr').forEach(tr => {
       if (!/Clone/.test(tr.innerText) || !/Modify/.test(tr.innerText)) return;
       const tds = [...tr.children].filter(c => /^(TD|TH)$/.test(c.tagName));
@@ -51,8 +60,13 @@
       if (!link) return;
       const [acc, tot] = txt(link).split('/').map(s => parseInt(s, 10));
       const groups = (tds[ti - 1] ? tds[ti - 1].innerText : '').split('\n').map(s => s.trim()).filter(Boolean).join(' | ');
+      let dh = null;
+      for (const h of dHeads) { if (h.compareDocumentPosition(tr) & 4) dh = h; else break; }
+      const dLabel = dh ? txt(dh) : '';
       out.push({
         tr, link,
+        date: dLabel ? dLabel.slice(0, 10) : '',
+        dateLabel: dLabel,
         type: txt(tds[ti]),
         groups,
         accepted: acc, total: tot,
@@ -194,8 +208,9 @@
     return b;
   }
 
-  const st = { vet: true, vto: true, time: '', off: new Set(), hl: 'all', kw: 'Nexus' };
-  const slotKey = s => [s.type, s.start, s.end, s.groups].join('~');
+  const st = { vet: true, vto: true, time: '', off: new Set(), hl: 'all', kw: 'Nexus', pageFilter: false, pfWasOn: false, ov: {} };
+  const slotKey = s => [s.date, s.type, s.start, s.end, s.groups].join('~');
+  const todayStr = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
   const pad = x => x.replace(/^(\d):/, '0$1:');
 
   function timeMatch(s) {
@@ -240,6 +255,10 @@
     return d;
   };
 
+  function applyPageFilter() {
+    getSlots().forEach(sl => { sl.tr.style.display = (st.pageFilter && !typeOk(sl)) ? 'none' : ''; });
+  }
+
   function render() {
     if (busy) return;
     const slots = getSlots();
@@ -248,8 +267,12 @@
 
     // 1. type filter
     const b1 = box('1. Type');
-    b1.appendChild(chk('VET', st.vet, v => { st.vet = v; render(); }));
-    b1.appendChild(chk('VTO', st.vto, v => { st.vto = v; render(); }));
+    b1.appendChild(chk('VET', st.vet, v => { st.vet = v; applyPageFilter(); render(); }));
+    b1.appendChild(chk('VTO', st.vto, v => { st.vto = v; applyPageFilter(); render(); }));
+    const pf = document.createElement('div');
+    pf.style.marginTop = '3px';
+    pf.appendChild(chk('Also hide the other type on the page table', st.pageFilter, v => { st.pageFilter = v; st.pfWasOn = true; applyPageFilter(); }));
+    b1.appendChild(pf);
     panel.appendChild(b1);
 
     // 2. timings
@@ -264,23 +287,66 @@
     hint.style.cssText = 'color:#888;font-size:11px;margin:2px 0 4px';
     hint.textContent = 'Type times (matches start or end; "06:30-13:00" matches the exact slot) or tick slots below. Blank = all.';
     b2.appendChild(hint);
-    ['VTO', 'VET'].forEach(type => {
-      const list = slots.filter(s => s.type === type)
-        .sort((a, b) => (a.start + a.end).localeCompare(b.start + b.end));
-      if (!list.length) return;
+    // slots grouped by date: collapsible, only today's date is open by default
+    const today = todayStr();
+    const dates = [...new Set(slots.map(s => s.date || ''))].sort();
+    const isOpen = d => (d in st.ov ? !!st.ov[d] : d === today);
+    if (!st.vet && !st.vto) {
+      const none = document.createElement('div');
+      none.style.color = '#888';
+      none.textContent = 'Tick VET and/or VTO to list slots.';
+      b2.appendChild(none);
+    }
+    if (st.vet || st.vto) dates.forEach(d => {
+      const ds = slots.filter(s => (s.date || '') === d && typeOk(s));
+      const label = (slots.find(s => (s.date || '') === d) || {}).dateLabel || 'Unknown date';
+      const open = isOpen(d);
+      const nT = ds.filter(s => s.type === 'VTO').length, nV = ds.filter(s => s.type === 'VET').length;
       const hd = document.createElement('div');
-      hd.style.cssText = 'font-weight:bold;margin-top:4px';
-      hd.textContent = `${type} (${list.length})`;
+      hd.style.cssText = 'display:flex;align-items:center;gap:6px;margin-top:6px;padding:3px 4px;background:#f1eaff;border-radius:4px;cursor:pointer;font-weight:bold';
+      const arrow = document.createElement('span');
+      arrow.textContent = open ? '\u25BC' : '\u25B6';
+      const lab = document.createElement('span');
+      lab.style.flex = '1';
+      lab.textContent = label + (d === today ? ' (today)' : '') + '  \u2013  ' +
+        [st.vto ? 'VTO ' + nT : '', st.vet ? 'VET ' + nV : ''].filter(Boolean).join(' / ');
+      hd.appendChild(arrow);
+      hd.appendChild(lab);
+      const cb = document.createElement('input');
+      cb.type = 'checkbox';
+      cb.title = 'Select / unselect every slot on this date';
+      cb.checked = ds.length > 0 && ds.every(s => !st.off.has(slotKey(s)));
+      cb.onclick = e => e.stopPropagation();
+      cb.onchange = () => { ds.forEach(s => (cb.checked ? st.off.delete(slotKey(s)) : st.off.add(slotKey(s)))); render(); };
+      hd.appendChild(cb);
+      hd.onclick = () => { st.ov[d] = !open; render(); };
       b2.appendChild(hd);
-      list.forEach(s => {
-        const row = document.createElement('div');
-        row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:1px 0';
-        const ok = typeOk(s) && timeMatch(s);
-        if (!ok) row.style.opacity = '.4';
-        row.appendChild(chk(`${s.start} - ${s.end} (${s.accepted}/${s.total})`, ok && !st.off.has(slotKey(s)),
-          v => { if (v) st.off.delete(slotKey(s)); else st.off.add(slotKey(s)); }));
-        row.appendChild(btn('CSV', () => run([s], `${type}_${s.start.replace(':', '')}-${s.end.replace(':', '')}.csv`)));
-        b2.appendChild(row);
+      if (!open) return;
+      if (!ds.length) {
+        const e = document.createElement('div');
+        e.style.cssText = 'color:#888;padding:2px 6px';
+        e.textContent = 'No slots of the selected type';
+        b2.appendChild(e);
+        return;
+      }
+      ['VTO', 'VET'].forEach(type => {
+        const list = ds.filter(s => s.type === type)
+          .sort((a, b) => (a.start + a.end).localeCompare(b.start + b.end));
+        if (!list.length) return;
+        const th = document.createElement('div');
+        th.style.cssText = 'font-weight:bold;margin:4px 0 0 6px';
+        th.textContent = `${type} (${list.length})`;
+        b2.appendChild(th);
+        list.forEach(s => {
+          const row = document.createElement('div');
+          row.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:1px 0 1px 6px';
+          const ok = timeMatch(s);
+          if (!ok) row.style.opacity = '.4';
+          row.appendChild(chk(`${s.start} - ${s.end} (${s.accepted}/${s.total})`, ok && !st.off.has(slotKey(s)),
+            v => { if (v) st.off.delete(slotKey(s)); else st.off.add(slotKey(s)); }));
+          row.appendChild(btn('CSV', () => run([s], `${s.date || 'date'}_${type}_${s.start.replace(':', '')}-${s.end.replace(':', '')}.csv`)));
+          b2.appendChild(row);
+        });
       });
     });
     panel.appendChild(b2);
@@ -450,7 +516,8 @@
       const j = JSON.parse(localStorage.getItem(LS) || '{}');
       ['interval', 'clickSearch', 'autoDl', 'sound', 'on', 'autoUpdate', 'promptedVer'].forEach(k => { if (k in (j.wd || {})) wd[k] = j.wd[k]; });
       if (j.st) {
-        ['vet', 'vto', 'time', 'hl', 'kw'].forEach(k => { if (k in j.st) st[k] = j.st[k]; });
+        ['vet', 'vto', 'time', 'hl', 'kw', 'pageFilter'].forEach(k => { if (k in j.st) st[k] = j.st[k]; });
+        if (j.st.ov && typeof j.st.ov === 'object') st.ov = j.st.ov;
         st.off = new Set(j.st.off || []);
       }
     } catch (e) { /* ignore */ }
@@ -459,7 +526,7 @@
     try {
       localStorage.setItem(LS, JSON.stringify({
         wd: { interval: wd.interval, clickSearch: wd.clickSearch, autoDl: wd.autoDl, sound: wd.sound, on: wd.on, autoUpdate: wd.autoUpdate, promptedVer: wd.promptedVer },
-        st: { vet: st.vet, vto: st.vto, time: st.time, hl: st.hl, kw: st.kw, off: [...st.off] }
+        st: { vet: st.vet, vto: st.vto, time: st.time, hl: st.hl, kw: st.kw, pageFilter: st.pageFilter, ov: st.ov, off: [...st.off] }
       }));
     } catch (e) { /* ignore */ }
   }
@@ -518,7 +585,7 @@
 
   function snapshot(slots) {
     const m = {};
-    slots.forEach(s => { m[slotKey(s)] = { acc: s.accepted, tot: s.total, label: `${s.type} ${s.start}-${s.end}` }; });
+    slots.forEach(s => { m[slotKey(s)] = { acc: s.accepted, tot: s.total, label: `${s.date} ${s.type} ${s.start}-${s.end}` }; });
     return m;
   }
   function diffSnap(a, b) {
@@ -629,6 +696,7 @@
       if (ok) ok.click();
       setStatus('Reset after stall');
     }
+    if (on && (st.pageFilter || st.pfWasOn)) { applyPageFilter(); st.pfWasOn = st.pageFilter; }
     saveSettings();
   }
 
