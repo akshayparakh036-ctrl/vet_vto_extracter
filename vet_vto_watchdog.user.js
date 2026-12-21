@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         VET/VTO Watchdog + Accepted Names CSV (DSO2)
 // @namespace    vet-vto-watchdog
-// @version      2.5.0-watchdog
+// @version      2.5.1-watchdog
 // @description  Watches DSO2 opportunity-admin for VET/VTO changes, downloads accepted associates as CSV. Includes a forced self-update watchdog (GitHub).
 // @match        https://scheduling.amazon.com/*
 // @noframes
 // @homepageURL  https://github.com/akshayparakh036-ctrl/vet_vto_extracter
 // @supportURL   https://github.com/akshayparakh036-ctrl/vet_vto_extracter/issues
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.5.0
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.5.0
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.5.1
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.5.1
 // @author       Akshay(akparaks)
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -104,9 +104,10 @@
     slot.link.click();
     const tab = await waitFor(() => [...document.querySelectorAll('a,li,button,span')]
       .find(e => vis(e) && /^Accepted List/i.test(txt(e))));
-    if (!tab) return { date: '', rows: [] };
+    if (!tab) return { date: '', rows: [], err: 'Accepted tab not found (popup did not open)' };
     tab.click();
     const table = await waitFor(findAcceptedTable);
+    if (!table) return { date: '', rows: [], err: 'Accepted table not found' };
     // let rows populate
     await waitFor(() => { const t = findAcceptedTable(); return t && t.querySelectorAll('tr').length > 1; }, 4000);
     await sleep(250);
@@ -128,7 +129,7 @@
     if (ok) ok.click();
     await waitFor(() => !findAcceptedTable(), 3000);
     await sleep(200);
-    return { date, rows };
+    return { date, rows, err: rows.length ? '' : 'table had no rows' };
   }
 
   // ---------- CSV ----------
@@ -196,19 +197,36 @@
 
   let busy = false;
   let busySince = 0;
+  async function collect(slots, records, errs) {
+    const used = new Set();
+    for (let i = 0; i < slots.length; i++) {
+      const s0 = slots[i];
+      // the page may have re-drawn its table since the panel was built: look the slot up again
+      const s = getSlots().find(x => slotKey(x) === slotKey(s0) && !used.has(x.tr)) || s0;
+      used.add(s.tr);
+      setStatus(`${i + 1}/${slots.length} ${s.type} ${s.start}-${s.end}`);
+      const { date, rows, err } = await scrapeSlot(s);
+      if (err) errs.push(`${s.type} ${s.start}-${s.end}: ${err}`);
+      rows.filter(r => st.hl === 'all' || (st.hl === 'only' ? r.hl : !r.hl))
+        .forEach(r => records.push([date, s.type, s.groups, s.start, s.end, r.c[0].replace(/,\s+/g, ','), ...r.c.slice(1), r.hl ? 'Yes' : 'No']));
+    }
+  }
+
   async function run(slots, fileName) {
     if (busy) return;
     busy = true; busySince = Date.now();
     setStatus('Working...');
-    const records = [];
-    startQuiet(slots);
+    const records = [], errs = [];
     try {
-      for (let i = 0; i < slots.length; i++) {
-        const s = slots[i];
-        setStatus(`${i + 1}/${slots.length} ${s.type} ${s.start}-${s.end}`);
-        const { date, rows } = await scrapeSlot(s);
-        rows.filter(r => st.hl === 'all' || (st.hl === 'only' ? r.hl : !r.hl))
-          .forEach(r => records.push([date, s.type, s.groups, s.start, s.end, r.c[0].replace(/,\s+/g, ','), ...r.c.slice(1), r.hl ? 'Yes' : 'No']));
+      startQuiet(slots);
+      await collect(slots, records, errs);
+      if (!records.length && quiet.on) {
+        // hidden-popup mode read nothing: try once more with the popup visible
+        stopQuiet();
+        errs.length = 0;
+        setStatus('Nothing read with the popup hidden - retrying visibly...');
+        await sleep(600);
+        await collect(slots, records, errs);
       }
       const seen = new Set();
       for (let i = records.length - 1; i >= 0; i--) {
@@ -216,14 +234,15 @@
         if (seen.has(k)) records.splice(i, 1); else seen.add(k);
       }
       records.sort((a, b) => (a[0] + a[1] + a[3] + a[4]).localeCompare(b[0] + b[1] + b[3] + b[4]) || String(a[5]).localeCompare(String(b[5])));
-      if (!records.length) { setStatus('No accepted names found'); }
-      else {
+      if (!records.length) {
+        setStatus('No accepted names found' + (errs.length ? ' - ' + errs[0] : ' (slots had 0 accepted rows)'));
+      } else {
         download(fileName, toCSV(records));
-        setStatus(`Downloaded ${records.length} names`);
+        setStatus(`Downloaded ${records.length} names` + (errs.length ? ` (${errs.length} slot(s) failed: ${errs[0]})` : ''));
       }
     } catch (e) {
       console.error(e);
-      setStatus('Error - see console');
+      setStatus('Error: ' + (e && e.message ? e.message : e));
     }
     stopQuiet();
     busy = false;
@@ -479,7 +498,7 @@
     bar.style.marginTop = '10px';
     const n = chosen(slots).length;
     bar.appendChild(btn(`Download selected CSV (${n} slot${n === 1 ? '' : 's'})`, () => {
-      const sel = chosen(slots);
+      const sel = chosen(getSlots());
       if (!sel.length) { setStatus('Nothing selected'); return; }
       const tag = [st.vet && 'VET', st.vto && 'VTO'].filter(Boolean).join('_') || 'VET_VTO';
       run(sel, `${tag}_selected${st.hl !== 'all' ? '_' + st.hl : ''}.csv`);
