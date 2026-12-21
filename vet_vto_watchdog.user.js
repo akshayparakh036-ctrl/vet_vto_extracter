@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         VET/VTO Watchdog + Accepted Names CSV (DSO2)
 // @namespace    vet-vto-watchdog
-// @version      2.5.1-watchdog
+// @version      2.6.0-watchdog
 // @description  Watches DSO2 opportunity-admin for VET/VTO changes, downloads accepted associates as CSV. Includes a forced self-update watchdog (GitHub).
 // @match        https://scheduling.amazon.com/*
 // @noframes
 // @homepageURL  https://github.com/akshayparakh036-ctrl/vet_vto_extracter
 // @supportURL   https://github.com/akshayparakh036-ctrl/vet_vto_extracter/issues
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.5.1
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.5.1
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.6.0
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.6.0
 // @author       Akshay(akparaks)
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -61,11 +61,13 @@
       if (!link) return;
       const [acc, tot] = txt(link).split('/').map(s => parseInt(s, 10));
       const groups = (tds[ti - 1] ? tds[ti - 1].innerText : '').split('\n').map(s => s.trim()).filter(Boolean).join(' | ');
+      const kw = ((typeof st !== 'undefined' && st.kw) || '').toLowerCase();
+      const nx = tr.hasAttribute('data-nexus-hl') || !!tr.style.backgroundColor || (!!kw && groups.toLowerCase().includes(kw));
       let dh = null;
       for (const h of dHeads) { if (h.compareDocumentPosition(tr) & 4) dh = h; else break; }
       const dLabel = dh ? txt(dh) : '';
       out.push({
-        tr, link,
+        tr, link, nx,
         date: dLabel ? dLabel.slice(0, 10) : '',
         dateLabel: dLabel,
         type: txt(tds[ti]),
@@ -81,6 +83,10 @@
   }
 
   // ---------- modal scraping ----------
+  // the tab is <li heading="Accepted List (n)"><a ng-click="select($event)">: the click must land on the <a>
+  const findAcceptedTab = () =>
+    [...document.querySelectorAll('a')].find(e => vis(e) && /^Accepted List/i.test(txt(e))) ||
+    [...document.querySelectorAll('li,button,span')].find(e => vis(e) && /^Accepted List/i.test(txt(e)));
   const findAcceptedTable = () =>
     [...document.querySelectorAll('table')].find(t => vis(t) && /Time of Acceptance/i.test(t.innerText));
 
@@ -102,11 +108,11 @@
 
   async function scrapeSlot(slot) {
     slot.link.click();
-    const tab = await waitFor(() => [...document.querySelectorAll('a,li,button,span')]
-      .find(e => vis(e) && /^Accepted List/i.test(txt(e))));
+    const tab = await waitFor(findAcceptedTab);
     if (!tab) return { date: '', rows: [], err: 'Accepted tab not found (popup did not open)' };
     tab.click();
-    const table = await waitFor(findAcceptedTable);
+    let table = await waitFor(findAcceptedTable, 3000);
+    if (!table && tab.closest('li')) { tab.closest('li').click(); table = await waitFor(findAcceptedTable, 3000); }
     if (!table) return { date: '', rows: [], err: 'Accepted table not found' };
     // let rows populate
     await waitFor(() => { const t = findAcceptedTable(); return t && t.querySelectorAll('tr').length > 1; }, 4000);
@@ -136,7 +142,7 @@
   const esc = v => '"' + String(v == null ? '' : v).replace(/"/g, '""') + '"';
   function toCSV(records) {
     const head = ['Date', 'Type', 'Work Groups', 'Opp Start', 'Opp End', 'Employee Name', 'Employee Login',
-      'Employee ID', 'Home Process', 'Home Site', 'Time of Acceptance', 'Source', 'Highlighted'];
+      'Employee ID', 'Home Process', 'Home Site', 'Time of Acceptance', 'Source', 'Nexus/Highlighted'];
     const lines = [head.map(esc).join(',')];
     records.forEach(r => lines.push(r.map(esc).join(',')));
     return '\ufeff' + lines.join('\r\n');
@@ -207,8 +213,7 @@
       setStatus(`${i + 1}/${slots.length} ${s.type} ${s.start}-${s.end}`);
       const { date, rows, err } = await scrapeSlot(s);
       if (err) errs.push(`${s.type} ${s.start}-${s.end}: ${err}`);
-      rows.filter(r => st.hl === 'all' || (st.hl === 'only' ? r.hl : !r.hl))
-        .forEach(r => records.push([date, s.type, s.groups, s.start, s.end, r.c[0].replace(/,\s+/g, ','), ...r.c.slice(1), r.hl ? 'Yes' : 'No']));
+      rows.forEach(r => records.push([s.date || date, s.type, s.groups, s.start, s.end, r.c[0].replace(/,\s+/g, ','), ...r.c.slice(1), s.nx ? 'Yes' : 'No']));
     }
   }
 
@@ -298,7 +303,8 @@
       return pad(tok) === s.start || pad(tok) === s.end;
     });
   }
-  const typeOk = s => (s.type === 'VET' && st.vet) || (s.type === 'VTO' && st.vto);
+  const hlOk = s => st.hl === 'all' || (st.hl === 'only' ? !!s.nx : !s.nx);
+  const typeOk = s => ((s.type === 'VET' && st.vet) || (s.type === 'VTO' && st.vto)) && hlOk(s);
   const isChosen = s => typeOk(s) && timeMatch(s) && !st.off.has(gKey(s));
   const chosen = slots => slots.filter(s => isChosen(s) && s.accepted > 0);
 
@@ -425,6 +431,18 @@
       tw.appendChild(dl);
     }
     b1.appendChild(tw);
+    const nxr = document.createElement('div');
+    nxr.style.cssText = 'margin-top:6px;font-size:12px';
+    nxr.appendChild(document.createTextNode('Highlighted (Nexus) slots: '));
+    const nsel = document.createElement('select');
+    [['all', 'Include'], ['exclude', 'Eliminate'], ['only', 'Show only']].forEach(([v, l]) => {
+      const o = document.createElement('option');
+      o.value = v; o.textContent = l; o.selected = st.hl === v;
+      nsel.appendChild(o);
+    });
+    nsel.onchange = () => { st.hl = nsel.value; applyPageFilter(); render(); };
+    nxr.appendChild(nsel);
+    b1.appendChild(nxr);
     panel.appendChild(b1);
 
     // 2. slots grouped by date (collapsible; only today open by default), same-time slots combined
@@ -529,12 +547,12 @@
 
     // highlight
     const b3 = box('Highlighted / Nexus');
-    b3.appendChild(radio('Include everyone', 'all'));
-    b3.appendChild(radio('Eliminate highlighted', 'exclude'));
-    b3.appendChild(radio('Show only highlighted', 'only'));
+    b3.appendChild(radio('Include all slots', 'all'));
+    b3.appendChild(radio('Eliminate highlighted (Nexus) slots', 'exclude'));
+    b3.appendChild(radio('Show only highlighted (Nexus) slots', 'only'));
     const kwRow = document.createElement('div');
     kwRow.style.marginTop = '4px';
-    kwRow.appendChild(document.createTextNode('Also highlighted if row contains: '));
+    kwRow.appendChild(document.createTextNode('Also treat a slot as highlighted if its work group contains: '));
     const kw = document.createElement('input');
     kw.type = 'text'; kw.value = st.kw; kw.style.cssText = 'width:90px;padding:2px';
     kw.onchange = () => { st.kw = kw.value.trim(); };
@@ -542,7 +560,7 @@
     b3.appendChild(kwRow);
     const note = document.createElement('div');
     note.style.cssText = 'color:#888;font-size:11px';
-    note.textContent = 'Highlighted = coloured row background in the popup, or contains the word above.';
+    note.textContent = 'Highlighted slot = row coloured by the page (data-nexus-hl / background), or work group contains the word above.';
     b3.appendChild(note);
     panel.appendChild(b3);
 
@@ -662,8 +680,7 @@
         log('Headcount link used', `<${slot.link.tagName.toLowerCase()}> ${clip(flat(slot.link.outerHTML), 500)}`);
         const net = hookNet();
         slot.link.click();
-        const tab = await waitFor(() => [...document.querySelectorAll('a,li,button,span,div')]
-          .find(e => vis(e) && e.childElementCount < 3 && /^Accepted List/i.test(txt(e))), 6000);
+        const tab = await waitFor(findAcceptedTab, 6000);
         log('Accepted tab found', tab ? 'YES' : 'NO');
         if (tab) {
           log('Tab HTML', clip(flat(tab.outerHTML), 600));
