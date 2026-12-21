@@ -1,14 +1,14 @@
 // ==UserScript==
 // @name         VET/VTO Watchdog + Accepted Names CSV (DSO2)
 // @namespace    vet-vto-watchdog
-// @version      2.4.0-watchdog
+// @version      2.5.0-watchdog
 // @description  Watches DSO2 opportunity-admin for VET/VTO changes, downloads accepted associates as CSV. Includes a forced self-update watchdog (GitHub).
 // @match        https://scheduling.amazon.com/*
 // @noframes
 // @homepageURL  https://github.com/akshayparakh036-ctrl/vet_vto_extracter
 // @supportURL   https://github.com/akshayparakh036-ctrl/vet_vto_extracter/issues
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.4.0
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.4.0
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.5.0
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.5.0
 // @author       Akshay(akparaks)
 // @grant        GM_xmlhttpRequest
 // @grant        unsafeWindow
@@ -315,6 +315,7 @@
   }
 
   let view = 'main';
+  let ddOpen = false;
 
   // combine slots that share date + type + start + end (e.g. two VETs at 03:30) into one entry
   function groupSlots(list) {
@@ -351,16 +352,60 @@
 
   function renderMain(slots) {
     // 1. type
-    const b1 = box('1. Type');
+    const b1 = box('1. Type & timing');
     b1.appendChild(chk('VET', st.vet, v => { st.vet = v; applyPageFilter(); render(); }));
     b1.appendChild(chk('VTO', st.vto, v => { st.vto = v; applyPageFilter(); render(); }));
-    if (st.time.trim()) {
-      const tf = document.createElement('div');
-      tf.style.cssText = 'margin-top:3px;font-size:11px;color:#b45f06';
-      tf.appendChild(document.createTextNode(`Timing filter active: "${st.time}"  `));
-      tf.appendChild(btn('Clear', () => { st.time = ''; render(); }));
-      b1.appendChild(tf);
+    // timing dropdown (multi-select): feeds the same filter as the typed box in Settings
+    const normTok = t => (t.includes('-') ? t.split('-').map(pad).join('-') : pad(t));
+    const toks = st.time.trim().replace(/\s*[-\u2013]\s*/g, '-').split(/[,;\s]+/).filter(Boolean).map(normTok);
+    const rangeCount = new Map();
+    groupSlots(slots.filter(typeOk)).forEach(g => {
+      const r = g.start + '-' + g.end;
+      rangeCount.set(r, (rangeCount.get(r) || 0) + 1);
+    });
+    const ranges = [...rangeCount.keys()].sort();
+    const tw = document.createElement('div');
+    tw.style.marginTop = '6px';
+    const tl = document.createElement('div');
+    tl.style.cssText = 'font-size:11px;color:#555;margin-bottom:2px';
+    tl.textContent = 'Timing';
+    tw.appendChild(tl);
+    const ddBtn = document.createElement('button');
+    ddBtn.type = 'button';
+    ddBtn.style.cssText = 'width:100%;display:flex;justify-content:space-between;align-items:center;gap:8px;padding:4px 8px;border:1px solid #999;border-radius:4px;background:#fff;color:#111;cursor:pointer;font-size:12px;text-align:left';
+    const ddTxt = document.createElement('span');
+    ddTxt.textContent = toks.length ? toks.map(t => t.replace('-', ' - ')).join(', ') : 'All timings';
+    const ddArrow = document.createElement('span');
+    ddArrow.textContent = ddOpen ? '\u25B2' : '\u25BC';
+    ddBtn.appendChild(ddTxt);
+    ddBtn.appendChild(ddArrow);
+    ddBtn.onclick = () => { ddOpen = !ddOpen; render(); };
+    tw.appendChild(ddBtn);
+    if (ddOpen) {
+      const dl = document.createElement('div');
+      dl.style.cssText = 'max-height:160px;overflow:auto;border:1px solid #ccc;border-top:none;border-radius:0 0 4px 4px;padding:4px 6px;background:#fafafa';
+      const all = document.createElement('div');
+      all.appendChild(chk('All timings', toks.length === 0, () => { st.time = ''; render(); }));
+      dl.appendChild(all);
+      if (!ranges.length) {
+        const e = document.createElement('div');
+        e.style.cssText = 'color:#888;font-size:11px';
+        e.textContent = 'No timings found for the selected type';
+        dl.appendChild(e);
+      }
+      ranges.forEach(r => {
+        const row = document.createElement('div');
+        row.appendChild(chk(`${r.replace('-', ' - ')} (${rangeCount.get(r)})`, toks.includes(r), v => {
+          const set = new Set(toks);
+          if (v) set.add(r); else set.delete(r);
+          st.time = [...set].join(', ');
+          render();
+        }));
+        dl.appendChild(row);
+      });
+      tw.appendChild(dl);
     }
+    b1.appendChild(tw);
     panel.appendChild(b1);
 
     // 2. slots grouped by date (collapsible; only today open by default), same-time slots combined
