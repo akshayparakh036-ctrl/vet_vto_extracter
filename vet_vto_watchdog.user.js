@@ -1,16 +1,17 @@
 // ==UserScript==
 // @name         VET/VTO Watchdog + Accepted Names CSV (DSO2)
 // @namespace    vet-vto-watchdog
-// @version      2.3.0-watchdog
+// @version      2.4.0-watchdog
 // @description  Watches DSO2 opportunity-admin for VET/VTO changes, downloads accepted associates as CSV. Includes a forced self-update watchdog (GitHub).
 // @match        https://scheduling.amazon.com/*
 // @noframes
 // @homepageURL  https://github.com/akshayparakh036-ctrl/vet_vto_extracter
 // @supportURL   https://github.com/akshayparakh036-ctrl/vet_vto_extracter/issues
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.3.0
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.3.0
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.4.0
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=2.4.0
 // @author       Akshay(akparaks)
 // @grant        GM_xmlhttpRequest
+// @grant        unsafeWindow
 // @grant        GM_openInTab
 // @grant        GM_notification
 // @grant        GM_registerMenuCommand
@@ -148,6 +149,51 @@
     setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
   }
 
+  // ---------- quiet mode: keep the accepted-list popup invisible while scraping ----------
+  const quiet = { on: false, els: new Set(), base: null, trs: [], obs: null, iv: null, pend: false };
+  function quietSkip(el) {
+    return el === document.body || el === document.documentElement || el === panel || el === dot ||
+      el.contains(panel) || el.contains(dot) || quiet.trs.some(t => el.contains(t));
+  }
+  function quietHideEl(el) {
+    if (quiet.els.has(el)) return;
+    el.style.setProperty('opacity', '0', 'important');
+    el.style.setProperty('pointer-events', 'none', 'important');
+    el.style.setProperty('transition', 'none', 'important');
+    quiet.els.add(el);
+  }
+  function quietHide() {
+    if (!quiet.on) return;
+    [...document.body.children].forEach(el => {
+      if (!quiet.base.has(el) && !/^(SCRIPT|STYLE|LINK)$/.test(el.tagName) && !quietSkip(el)) quietHideEl(el);
+    });
+    document.querySelectorAll('[role=dialog],[class*=modal],[class*=dialog],[class*=overlay],[class*=backdrop]').forEach(el => {
+      if (quietSkip(el)) return;
+      if (/backdrop|overlay/i.test(el.getAttribute('class') || '') || /Eligible List|Accepted List/.test(el.textContent)) quietHideEl(el);
+    });
+  }
+  function startQuiet(slots) {
+    if (!st.quietPopup) return;
+    quiet.on = true;
+    quiet.base = new Set(document.body.children);
+    quiet.trs = slots.map(s => s.tr);
+    quiet.obs = new MutationObserver(() => {
+      if (quiet.pend) return;
+      quiet.pend = true;
+      requestAnimationFrame(() => { quiet.pend = false; quietHide(); });
+    });
+    quiet.obs.observe(document.body, { childList: true, subtree: true, attributes: true, attributeFilter: ['class', 'style'] });
+    quiet.iv = setInterval(quietHide, 60);
+  }
+  function stopQuiet() {
+    if (!quiet.on) return;
+    quiet.on = false;
+    clearInterval(quiet.iv);
+    if (quiet.obs) quiet.obs.disconnect();
+    quiet.els.forEach(el => ['opacity', 'pointer-events', 'transition'].forEach(p => el.style.removeProperty(p)));
+    quiet.els.clear();
+  }
+
   let busy = false;
   let busySince = 0;
   async function run(slots, fileName) {
@@ -155,13 +201,14 @@
     busy = true; busySince = Date.now();
     setStatus('Working...');
     const records = [];
+    startQuiet(slots);
     try {
       for (let i = 0; i < slots.length; i++) {
         const s = slots[i];
         setStatus(`${i + 1}/${slots.length} ${s.type} ${s.start}-${s.end}`);
         const { date, rows } = await scrapeSlot(s);
         rows.filter(r => st.hl === 'all' || (st.hl === 'only' ? r.hl : !r.hl))
-          .forEach(r => records.push([date, s.type, s.groups, s.start, s.end, ...r.c, r.hl ? 'Yes' : 'No']));
+          .forEach(r => records.push([date, s.type, s.groups, s.start, s.end, r.c[0].replace(/,\s+/g, ','), ...r.c.slice(1), r.hl ? 'Yes' : 'No']));
       }
       const seen = new Set();
       for (let i = records.length - 1; i >= 0; i--) {
@@ -178,6 +225,7 @@
       console.error(e);
       setStatus('Error - see console');
     }
+    stopQuiet();
     busy = false;
   }
 
@@ -214,7 +262,7 @@
     return b;
   }
 
-  const st = { vet: true, vto: true, time: '', off: new Set(), hl: 'all', kw: 'Nexus', pageFilter: false, pfWasOn: false, ov: {} };
+  const st = { vet: true, vto: true, time: '', off: new Set(), hl: 'all', kw: 'Nexus', pageFilter: false, pfWasOn: false, ov: {}, quietPopup: true };
   const slotKey = s => [s.date, s.type, s.start, s.end, s.groups].join('~');
   const gKey = s => [s.date, s.type, s.start, s.end].join('~');
   const todayStr = () => { const d = new Date(), p = n => String(n).padStart(2, '0'); return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`; };
@@ -407,6 +455,9 @@
     hint.style.cssText = 'color:#888;font-size:11px;margin:2px 0 4px';
     hint.textContent = 'A single time matches a slot start or end; "06:30-13:00" matches the exact slot. Blank = all timings.';
     b2.appendChild(hint);
+    const qp = document.createElement('div');
+    qp.appendChild(chk('Hide the popup while downloading', st.quietPopup, v => { st.quietPopup = v; }));
+    b2.appendChild(qp);
     const pf = document.createElement('div');
     pf.appendChild(chk('Hide the other type on the page table too', st.pageFilter, v => { st.pageFilter = v; st.pfWasOn = true; applyPageFilter(); }));
     b2.appendChild(pf);
@@ -467,6 +518,48 @@
     return best || (from && from.parentElement && from.parentElement.parentElement) || from;
   }
 
+  // ---------- network spy (diagnostics only): records requests made while the popup opens ----------
+  function shapeOf(v, d = 0) {
+    if (Array.isArray(v)) return '[' + (v.length ? shapeOf(v[0], d + 1) : '') + ']x' + v.length;
+    if (v && typeof v === 'object') {
+      if (d > 3) return '{...}';
+      return '{' + Object.keys(v).slice(0, 25).map(k => k + ':' + shapeOf(v[k], d + 1)).join(',') + '}';
+    }
+    return typeof v;
+  }
+  function hookNet() {
+    const pw = typeof unsafeWindow !== 'undefined' ? unsafeWindow : window;
+    const list = [];
+    const mask = u => String(u).replace(/\d{6,}/g, '#');
+    const rec = (m, u, status, text, body) => {
+      let sh;
+      try { sh = shapeOf(JSON.parse(text)); } catch (e) { sh = 'non-json ' + String(text || '').length + ' chars'; }
+      list.push(`${m} ${mask(u)} -> ${status}${body ? ' body=' + mask(String(body).slice(0, 250)) : ''} resp=${sh.slice(0, 700)}`);
+    };
+    let oF, oO, oS;
+    try {
+      oF = pw.fetch; oO = pw.XMLHttpRequest.prototype.open; oS = pw.XMLHttpRequest.prototype.send;
+      pw.fetch = function (...a) {
+        const u = typeof a[0] === 'string' ? a[0] : (a[0] && a[0].url);
+        const m = (a[1] && a[1].method) || 'GET';
+        const b = a[1] && typeof a[1].body === 'string' ? a[1].body : '';
+        const p = oF.apply(this, a);
+        try { p.then(r => r.clone().text().then(t => rec(m, u, r.status, t, b))).catch(() => {}); } catch (e) { /* ignore */ }
+        return p;
+      };
+      pw.XMLHttpRequest.prototype.open = function (m, u) { this.__vvc = [m, u]; return oO.apply(this, arguments); };
+      pw.XMLHttpRequest.prototype.send = function (body) {
+        this.addEventListener('loadend', () => {
+          try { rec(this.__vvc[0], this.__vvc[1], this.status, (this.responseType === '' || this.responseType === 'text') ? this.responseText : '', typeof body === 'string' ? body : ''); } catch (e) { /* ignore */ }
+        });
+        return oS.apply(this, arguments);
+      };
+    } catch (e) { list.push('hook failed: ' + e); }
+    const stop = () => { try { if (oF) pw.fetch = oF; if (oO) pw.XMLHttpRequest.prototype.open = oO; if (oS) pw.XMLHttpRequest.prototype.send = oS; } catch (e) { /* ignore */ } };
+    setTimeout(stop, 15000);
+    return { list, stop };
+  }
+
   async function diagnose() {
     if (busy) return;
     busy = true; busySince = Date.now();
@@ -503,6 +596,7 @@
         log('Modal test', 'Skipped - no slots parsed');
       } else {
         log('Headcount link used', `<${slot.link.tagName.toLowerCase()}> ${clip(flat(slot.link.outerHTML), 500)}`);
+        const net = hookNet();
         slot.link.click();
         const tab = await waitFor(() => [...document.querySelectorAll('a,li,button,span,div')]
           .find(e => vis(e) && e.childElementCount < 3 && /^Accepted List/i.test(txt(e))), 6000);
@@ -528,6 +622,8 @@
           if (ok) ok.click();
           await waitFor(() => !findAcceptedTable(), 3000);
           log('Modal closed', findAcceptedTable() ? 'NO - still open' : 'YES');
+          net.stop();
+          log('Network calls while the popup opened', net.list.join('\n') || 'none captured');
         }
       }
     } catch (e) {
@@ -571,7 +667,7 @@
       const j = JSON.parse(localStorage.getItem(LS) || '{}');
       ['interval', 'clickSearch', 'autoDl', 'sound', 'on', 'autoUpdate', 'promptedVer'].forEach(k => { if (k in (j.wd || {})) wd[k] = j.wd[k]; });
       if (j.st) {
-        ['vet', 'vto', 'time', 'hl', 'kw', 'pageFilter'].forEach(k => { if (k in j.st) st[k] = j.st[k]; });
+        ['vet', 'vto', 'time', 'hl', 'kw', 'pageFilter', 'quietPopup'].forEach(k => { if (k in j.st) st[k] = j.st[k]; });
         if (j.st.ov && typeof j.st.ov === 'object') st.ov = j.st.ov;
         st.off = new Set(j.st.off || []);
       }
@@ -581,7 +677,7 @@
     try {
       localStorage.setItem(LS, JSON.stringify({
         wd: { interval: wd.interval, clickSearch: wd.clickSearch, autoDl: wd.autoDl, sound: wd.sound, on: wd.on, autoUpdate: wd.autoUpdate, promptedVer: wd.promptedVer },
-        st: { vet: st.vet, vto: st.vto, time: st.time, hl: st.hl, kw: st.kw, pageFilter: st.pageFilter, ov: st.ov, off: [...st.off] }
+        st: { vet: st.vet, vto: st.vto, time: st.time, hl: st.hl, kw: st.kw, pageFilter: st.pageFilter, quietPopup: st.quietPopup, ov: st.ov, off: [...st.off] }
       }));
     } catch (e) { /* ignore */ }
   }
