@@ -1,15 +1,15 @@
 // ==UserScript==
 // @name         VET/VTO Accepted Names CSV (DSO2)
 // @namespace    vet-vto-watchdog
-// @version      3.2.0
-// @description  DSO2 opportunity-admin: VET/VTO accepted names to CSV. Reads the page data directly (no popup), popup scraping only as fallback.
+// @version      3.5.0
+// @description  DSO2 opportunity-admin: VET/VTO accepted names to ONE Excel file (sheet per slot, coloured header) or CSV. Fully offline: no external libraries. Reads the page data directly (no popup), popup scraping only as fallback.
 // @match        https://scheduling.amazon.com/*
 // @noframes
 // @author       Akshay(akparaks)
 // @homepageURL  https://github.com/akshayparakh036-ctrl/vet_vto_extracter
 // @supportURL   https://github.com/akshayparakh036-ctrl/vet_vto_extracter/issues
-// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=3.2.0
-// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=3.2.0
+// @updateURL    https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=3.5.0
+// @downloadURL  https://raw.githubusercontent.com/akshayparakh036-ctrl/vet_vto_extracter/refs/heads/main/vet_vto_watchdog.user.js?v=3.5.0
 // @grant        unsafeWindow
 // @run-at       document-idle
 // ==/UserScript==
@@ -24,7 +24,7 @@
   const h = (tag, props = {}, ...kids) => { const e = Object.assign(document.createElement(tag), props); e.append(...kids); return e; };
 
   // ---------- state (saved) ----------
-  const S = Object.assign({ vet: true, vto: true, time: '', hl: 'all', kw: 'Nexus', pageFilter: false, quietPopup: true, fast: true, ov: {}, off: [] },
+  const S = Object.assign({ vet: true, vto: true, time: '', hl: 'all', kw: 'Nexus', pageFilter: false, quietPopup: true, fast: true, fmt: 'xlsx', ov: {}, off: [] },
     JSON.parse(localStorage.vvc_v3 || '{}'));
   let busy = false, busyAt = 0, openDD = false, pfOn = false, view = 'main', diagText = '', why = '';
 
@@ -92,7 +92,7 @@
   // ---------- popup fallback (popup kept invisible by a style) ----------
   const Q = h('style', { textContent: '.modal,.modal-backdrop{opacity:0!important;transition:none!important}' });
   const tbl = () => $('table').find(t => shown(t) && /Time of Acceptance/.test(t.innerText));
-  const body = () => { const t = tbl(); return t ? $('tr', t).filter(r => r.cells.length >= 7) : []; };
+  const body = () => { const t = tbl(); return t ? $('tr', t).filter(r => r.querySelectorAll('td').length >= 7 && !/^Employee Name$/i.test(txt(r.querySelector('td,th')))) : []; };
   async function popup(s) {
     s.link.click();
     const tab = await wait(() => $('a').find(e => shown(e) && /^Accepted List/.test(txt(e))) || $('li').find(e => shown(e) && /^Accepted List/.test(txt(e))));
@@ -102,16 +102,83 @@
     if (!t && tab.closest('li')) { tab.closest('li').click(); t = await wait(tbl, 2500); }
     if (!t) return [[], 'Accepted table not found'];
     await wait(() => body().length >= s.acc, 3000);
-    const rows = body().map(r => [...r.cells].slice(0, 7).map(txt));
+    const rows = body().map(r => [...r.querySelectorAll('td')].slice(0, 7).map(txt));
     const ok = $('button,input[type=button],input[type=submit],a').find(e => shown(e) && /^OK$/i.test(txt(e) || e.value));
     if (ok) ok.click();
     await wait(() => !tbl(), 2500);
     return [rows, rows.length ? '' : 'table had no rows'];
   }
 
-  // ---------- run + csv ----------
+  // ---------- run + file ----------
   const HEAD = ['Date', 'Type', 'Work Groups', 'Opp Start', 'Opp End', 'Employee Name', 'Employee Login', 'Employee ID',
     'Home Process', 'Home Site', 'Time of Acceptance', 'Source', 'Nexus/Highlighted'];
+  // ---------- minimal .xlsx writer (zip "store" + SpreadsheetML), no libraries ----------
+  const HC = [['1F4E78', 'FFFFFF'], ['C00000', 'FFFFFF'], ['548235', 'FFFFFF'], ['FFC000', '000000'], ['7030A0', 'FFFFFF'], ['00B0F0', '000000'], ['00B050', '000000'],
+    ['ED7D31', '000000'], ['305496', 'FFFFFF'], ['FF66CC', '000000'], ['833C0B', 'FFFFFF'], ['A9D08E', '000000'], ['FF0000', 'FFFFFF']];   // [header fill, header text]
+  const WID = [12, 7, 42, 10, 10, 26, 16, 13, 18, 10, 20, 14, 14];
+  const X = s => String(s).replace(/[\x00-\x08\x0B\x0C\x0E-\x1F]/g, '').replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+  const XH = '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>', NS = 'http://schemas.openxmlformats.org/spreadsheetml/2006/main';
+  const REL = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships', PKG = 'http://schemas.openxmlformats.org/package/2006/relationships';
+  const fill = c => `<fill><patternFill patternType="solid"><fgColor rgb="FF${c}"/><bgColor indexed="64"/></patternFill></fill>`;
+  const STYLES = `${XH}<styleSheet xmlns="${NS}"><fonts count="${HC.length + 1}"><font><sz val="11"/><name val="Calibri"/></font>` +
+    HC.map(([, t]) => `<font><b/><sz val="11"/><color rgb="FF${t}"/><name val="Calibri"/></font>`).join('') + `</fonts>` +
+    `<fills count="${HC.length + 3}"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill>${HC.map(([f]) => fill(f)).join('')}${fill('FFC0CB')}</fills>` +
+    `<borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders><cellStyleXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellStyleXfs>` +
+    `<cellXfs count="${HC.length + 2}"><xf numFmtId="0" fontId="0" fillId="0" borderId="0" xfId="0"/>` +
+    HC.map((_, i) => `<xf numFmtId="0" fontId="${i + 1}" fillId="${i + 2}" borderId="0" xfId="0" applyFont="1" applyFill="1" applyAlignment="1"><alignment horizontal="center" vertical="center" wrapText="1"/></xf>`).join('') +
+    `<xf numFmtId="0" fontId="0" fillId="${HC.length + 2}" borderId="0" xfId="0" applyFill="1"/></cellXfs><cellStyles count="1"><cellStyle name="Normal" xfId="0" builtinId="0"/></cellStyles></styleSheet>`;   // style 1..13 = headers, 14 = Nexus (pink) row
+  function sheetXml(rows) {
+    const data = rows.map((row, ri) => `<row r="${ri + 1}"${ri ? '' : ' ht="22" customHeight="1"'}>` + row.map((v, c) =>
+      `<c r="${String.fromCharCode(65 + c)}${ri + 1}" t="inlineStr"${ri ? (row[12] === 'Yes' ? ' s="14"' : '') : ` s="${c + 1}"`}><is><t xml:space="preserve">${X(v)}</t></is></c>`).join('') + '</row>').join('');
+    return `${XH}<worksheet xmlns="${NS}"><sheetViews><sheetView workbookViewId="0"><pane ySplit="1" topLeftCell="A2" activePane="bottomLeft" state="frozen"/></sheetView></sheetViews>` +
+      `<cols>${WID.map((w, i) => `<col min="${i + 1}" max="${i + 1}" width="${w}" customWidth="1"/>`).join('')}</cols><sheetData>${data}</sheetData></worksheet>`;
+  }
+  const CRC = (() => { const t = []; for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xEDB88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  const crc32 = b => { let c = 0xFFFFFFFF; for (let i = 0; i < b.length; i++) c = CRC[(c ^ b[i]) & 255] ^ (c >>> 8); return (c ^ 0xFFFFFFFF) >>> 0; };
+  function zip(files) {
+    const enc = new TextEncoder(), parts = [], cd = [], u16 = n => [n & 255, (n >> 8) & 255], u32 = n => [n & 255, (n >> 8) & 255, (n >> 16) & 255, (n >>> 24) & 255];
+    let off = 0;
+    for (const [name, str] of files) {
+      const nb = enc.encode(name), d = enc.encode(str), c = crc32(d), mid = [...u16(0x0800), ...u16(0), ...u16(0), ...u16(0x21), ...u32(c), ...u32(d.length), ...u32(d.length), ...u16(nb.length), ...u16(0)];
+      const lh = new Uint8Array([0x50, 0x4b, 3, 4, ...u16(20), ...mid]);
+      parts.push(lh, nb, d);
+      cd.push(new Uint8Array([0x50, 0x4b, 1, 2, ...u16(20), ...u16(20), ...mid, ...u16(0), ...u16(0), ...u16(0), ...u32(0), ...u32(off)]), nb);
+      off += lh.length + nb.length + d.length;
+    }
+    const size = cd.reduce((a, b) => a + b.length, 0), n = files.length;
+    return new Blob([...parts, ...cd, new Uint8Array([0x50, 0x4b, 5, 6, 0, 0, 0, 0, ...u16(n), ...u16(n), ...u32(size), ...u32(off), 0, 0])], { type: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' });
+  }
+  const R = 'http://schemas.openxmlformats.org/officeDocument/2006/relationships';
+  const xlsx = sheets => zip([   // sheets: [[name, rows]]
+    ['[Content_Types].xml', `${XH}<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types"><Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/><Default Extension="xml" ContentType="application/xml"/>` +
+      `<Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/><Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>` +
+      sheets.map((_, i) => `<Override PartName="/xl/worksheets/sheet${i + 1}.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>`).join('') + '</Types>'],
+    ['_rels/.rels', `${XH}<Relationships xmlns="${PKG}"><Relationship Id="rId1" Type="${REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>`],
+    ['xl/workbook.xml', `${XH}<workbook xmlns="${NS}" xmlns:r="${R}"><sheets>${sheets.map(([n], i) => `<sheet name="${X(n)}" sheetId="${i + 1}" r:id="rId${i + 1}"/>`).join('')}</sheets></workbook>`],
+    ['xl/_rels/workbook.xml.rels', `${XH}<Relationships xmlns="${PKG}">${sheets.map((_, i) => `<Relationship Id="rId${i + 1}" Type="${REL}/worksheet" Target="worksheets/sheet${i + 1}.xml"/>`).join('')}` +
+      `<Relationship Id="rId${sheets.length + 1}" Type="${REL}/styles" Target="styles.xml"/></Relationships>`],
+    ['xl/styles.xml', STYLES],
+    ...sheets.map(([, rows], i) => [`xl/worksheets/sheet${i + 1}.xml`, sheetXml(rows)])]);
+  // one sheet per slot (date + type + time) plus an "All" sheet first
+  function sheetsFor(out) {
+    const m = new Map(), used = new Set(['all']);
+    out.forEach(r => { const k = [r[0], r[1], r[3], r[4]].join('~'); if (!m.has(k)) m.set(k, [HEAD]); m.get(k).push(r); });
+    const sh = [...m.entries()].map(([k, rows]) => {
+      const [d, t, s, e] = k.split('~');
+      const base = `${d ? d.slice(5) + ' ' : ''}${t} ${s.replace(':', '')}-${e.replace(':', '')}`.replace(/[\[\]:*?\/\\]/g, '').slice(0, 28);
+      let n = base, i = 2;
+      while (used.has(n.toLowerCase())) n = base + '_' + i++;
+      used.add(n.toLowerCase());
+      return [n, rows];
+    });
+    return sh.length > 1 ? [['All', [HEAD, ...out]], ...sh] : sh;
+  }
+  const save = (blob, name) => {
+    const a = h('a', { href: URL.createObjectURL(blob), download: name });
+    document.body.append(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
+  };
+
   async function pass(list, hide, I) {
     const rec = [], ctx = {}, used = new Set(); let live = null;
     if (hide) document.head.append(Q); else Q.remove();
@@ -130,7 +197,7 @@
     }
     return rec;
   }
-  async function run(list, name) {
+  async function run(list) {
     if (busy) return;
     busy = true; busyAt = Date.now(); why = ''; say('Working...');
     let I = { fast: 0, popup: 0, errs: [] }, rec = [];
@@ -141,15 +208,14 @@
         await sleep(400); I = { fast: 0, popup: 0, errs: [] };
         rec = await pass(list, false, I);
       }
-      const out = [...new Map(rec.map(r => [r.join('|'), r])).values()]
+      const out = [...new Map(rec.filter(r => !/^Employee Name$/i.test(r[5])).map(r => [r.join('|'), r])).values()]
         .sort((a, b) => [0, 1, 3, 4, 5].map(k => a[k]).join().localeCompare([0, 1, 3, 4, 5].map(k => b[k]).join()));
       if (!out.length) say('No accepted names found' + (I.errs.length ? ' - ' + I.errs[0] : '') + (why ? ' [fast read: ' + why + ']' : ''));
       else {
-        const csv = '\ufeff' + [HEAD, ...out].map(r => r.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\r\n');
-        const a = h('a', { href: URL.createObjectURL(new Blob([csv], { type: 'text/csv;charset=utf-8' })), download: name });
-        document.body.append(a); a.click();
-        setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 1000);
-        say(`Downloaded ${out.length} names` + (I.popup ? ` (${I.fast} slot(s) fast, ${I.popup} via popup${why ? ': ' + why : ''})` : ' (fast read)') +
+        const xl = S.fmt !== 'csv', sh = xl ? sheetsFor(out) : [], tag = [S.vet && 'VET', S.vto && 'VTO'].filter(Boolean).join('_') || 'VET_VTO';
+        save(xl ? xlsx(sh) : new Blob(['\ufeff' + [HEAD, ...out].map(r => r.map(v => '"' + String(v).replace(/"/g, '""') + '"').join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }),
+          `${tag}_${new Date().toLocaleDateString('en-CA')}${S.hl !== 'all' ? '_' + S.hl : ''}.${xl ? 'xlsx' : 'csv'}`);
+        say(`Downloaded ${out.length} names` + (xl ? ` in ${sh.length} sheet(s)` : '') + (I.popup ? ` (${I.fast} slot(s) fast, ${I.popup} via popup${why ? ': ' + why : ''})` : ' (fast read)') +
           (I.errs.length ? ` - ${I.errs.length} slot(s) failed: ${I.errs[0]}` : ''));
       }
     } catch (e) { console.error(e); say('Error: ' + e.message); }
@@ -214,15 +280,14 @@
         const l = gs.filter(g => g.type === type).sort((a, b) => (a.start + a.end).localeCompare(b.start + b.end));
         if (l.length) b2.append(h('div', { style: 'font-weight:bold;margin:4px 0 0 6px', textContent: `${type} (${l.length})` }));
         l.forEach(g => b2.append(h('div', { style: 'display:flex;align-items:center;justify-content:space-between;gap:8px;padding:1px 0 1px 6px;opacity:' + (okTime(g) ? 1 : 0.4) },
-          chk(`${g.start} - ${g.end} (${g.acc}/${g.tot})${g.list.length > 1 ? '  \u00D7' + g.list.length : ''}`, okTime(g) && !S.off.includes(g.k), v => setOff([g], v)),
-          btn('CSV', () => run(g.list, `${g.date || 'date'}_${type}_${g.start.replace(':', '')}-${g.end.replace(':', '')}.csv`)))));
+          chk(`${g.start} - ${g.end} (${g.acc}/${g.tot})${g.list.length > 1 ? '  \u00D7' + g.list.length : ''}`, okTime(g) && !S.off.includes(g.k), v => setOff([g], v)))));
       });
     });
 
     const n = chosen(all).length;
-    return [b1, b2, h('div', { style: 'margin-top:10px' }, btn(`Download selected CSV (${n} slot${n === 1 ? '' : 's'})`, () => {
+    return [b1, b2, h('div', { style: 'margin-top:10px' }, btn(`Download ${S.fmt === 'csv' ? 'CSV' : 'Excel'} (${n} slot${n === 1 ? '' : 's'})`, () => {
       const c = chosen(slots());
-      c.length ? run(c, `${[S.vet && 'VET', S.vto && 'VTO'].filter(Boolean).join('_') || 'VET_VTO'}_selected${S.hl !== 'all' ? '_' + S.hl : ''}.csv`) : say('Nothing selected');
+      c.length ? run(c) : say('Nothing selected');
     }))];
   }
 
@@ -231,6 +296,8 @@
       box('Timings filter', h('input', { type: 'text', value: S.time, placeholder: 'e.g. 03:30, 06:30-13:00', style: 'width:95%;padding:3px;box-sizing:border-box', onchange: e => { S.time = e.target.value; } }),
         note('A single time matches a slot start or end; "06:30-13:00" matches the exact slot. Blank = all timings.')),
       box('Download',
+        h('div', {}, 'File: ', h('select', { onchange: e => { S.fmt = e.target.value; } },
+          ...[['xlsx', 'Excel (.xlsx): sheet per slot, coloured header'], ['csv', 'CSV: one plain sheet']].map(([v, l]) => h('option', { value: v, textContent: l, selected: S.fmt === v })))),
         h('div', {}, chk('Fast read (use the page data, no popup)', S.fast, v => { S.fast = v; })),
         h('div', {}, chk('Hide the popup when the fallback has to open it', S.quietPopup, v => { S.quietPopup = v; })),
         h('div', {}, chk('Hide filtered-out slots on the page table too', S.pageFilter, v => { S.pageFilter = v; pfOn = true; pageFilter(); }))),
